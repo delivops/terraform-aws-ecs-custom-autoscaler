@@ -4,13 +4,19 @@ import logging
 import math
 import operator
 import os
-from datetime import datetime, timezone
+import re
+from datetime import UTC, datetime
 
 import boto3
-
-from adapters import (bullmq_adapter, cloudwatch_adapter, command_adapter,
-                      http_adapter, redis_adapter, sqs_adapter,
-                      victoria_metrics_adapter)
+from adapters import (
+    bullmq_adapter,
+    cloudwatch_adapter,
+    command_adapter,
+    http_adapter,
+    redis_adapter,
+    sqs_adapter,
+    victoria_metrics_adapter,
+)
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -66,6 +72,26 @@ def _update_desired_count(cluster, service, desired):
 
 # --- Pure helpers ----------------------------------------------------------
 
+# Credentials embedded in URLs (user:pass@host) and Authorization-style tokens
+# leak into redis-py / requests exception messages. Strip them before those
+# strings reach CloudWatch Logs or the returned decision log.
+_CREDENTIAL_PATTERNS = [
+    (re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@"), r"\g<scheme>***:***@"),
+    (
+        re.compile(r"(?i)(authorization|api[_-]?key|token|password)([\"'\s:=]+)(?:bearer\s+|basic\s+)?\S+"),
+        r"\1\2***",
+    ),
+]
+
+
+def _sanitize(message):
+    """Redact credentials that libraries embed in exception strings."""
+    text = str(message)
+    for pattern, repl in _CREDENTIAL_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
 def _clamp(value, lo, hi):
     return max(lo, min(hi, value))
 
@@ -118,7 +144,13 @@ def evaluate(config, source_values, source_errors, current_desired, state, now):
     in_rules = config.get("scale_in_rules") or []
     prev_breaches = state.get("breaches", {})
 
-    scale_in_suppressed = len(source_errors) > 0
+    # Suppress scale-in only when a source that actually feeds a scale-in
+    # decision (a target or a scale-in rule) failed to read. An error on a
+    # scale-out-only source must not pin the fleet at its high-water mark.
+    scale_in_source_names = {t["source"] for t in targets}
+    for r in in_rules:
+        scale_in_source_names.update(c["source"] for c in r["conditions"])
+    scale_in_suppressed = any(n in source_errors for n in scale_in_source_names)
 
     def available(names):
         return all(n not in source_errors and n in source_values for n in names)
@@ -351,13 +383,14 @@ def handler(event, context):
         try:
             source_values[name] = adapter(json.loads(spec["config"]))
         except Exception as e:  # noqa: BLE001 — any source failure is non-fatal
-            source_errors[name] = str(e)
-            logger.warning(json.dumps({"event": "source_read_error", "source": name, "error": str(e)}))
+            safe_error = _sanitize(e)
+            source_errors[name] = safe_error
+            logger.warning(json.dumps({"event": "source_read_error", "source": name, "error": safe_error}))
 
     # 2. Current ECS state + persisted scaling state.
     current_desired, running_count = _get_desired_count(cluster, service)
     state = _read_state(ssm_path)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     # 3. Decide.
     decision = evaluate(config, source_values, source_errors, current_desired, state, now)

@@ -12,8 +12,17 @@ lambda/function.zip
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+coverage.xml
+*.egg-info/
 .venv/
 .venv-test/
+
+# Terraform variable files (may contain secrets)
+*.tfvars
 
 # IDE
 .idea/

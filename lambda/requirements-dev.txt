@@ -1,0 +1,7 @@
+-r requirements.txt
+
+boto3>=1.34
+pytest>=8.0
+responses>=0.25
+fakeredis>=2.20
+ruff>=0.6

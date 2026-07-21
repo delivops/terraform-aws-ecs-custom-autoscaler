@@ -76,10 +76,23 @@ module "queue_autoscaler" {
 | `redis` | key length / value | `LLEN`, `GET`, `ZCARD`, `SCARD`, `HLEN`, `AUTO`; single `key` or summed `keys` |
 | `bullmq` | total jobs | sums `wait`/`active`/`delayed` by default |
 | `http` | numeric JSON field | dot-path extraction (e.g. `.data.count`) |
-| `cloudwatch` | latest datapoint | any namespace/metric/statistic |
+| `cloudwatch` | most recent datapoint | any namespace/metric/statistic |
 | `sqs` | message count | optional `include_in_flight` |
 | `victoria_metrics` | PromQL/MetricsQL result | scalar, or summed vector/matrix |
 | `command` | stdout as number | escape hatch; runs via shell — trusted input only |
+
+Notes:
+- **Redis `AUTO`** picks the count command from each key's type (`list`→`LLEN`,
+  `zset`→`ZCARD`, `set`→`SCARD`, `hash`→`HLEN`, `string`→`GET`); missing keys
+  count as 0, and mixed-type `keys` are summed.
+- **BullMQ `include`** accepts `wait`, `active`, `paused`, `delayed`, `completed`,
+  `failed` (default `["wait","active","delayed"]`). Avoid `completed`/`failed`
+  unless you prune them — they grow unbounded.
+- **`cloudwatch`** returns the statistic from the most recent datapoint in a
+  `period × 3` window; prefer `Average`/`Maximum` for stability (the current
+  bucket can be partial for cumulative statistics like `Sum`).
+- **`command`** dependencies (e.g. `redis-cli`) must be provided via
+  `layer_arns` — Lambda layer ARNs attached to the function.
 
 ### Policies
 
@@ -136,8 +149,8 @@ sqs = { queue_url = "https://sqs.../my-queue", include_in_flight = true }
 # Victoria Metrics — PromQL/MetricsQL; vector/matrix results are summed
 victoria_metrics = { url = "http://vmselect:8481/select/0/prometheus", query = "sum(rate(http_requests_total[1m]))" }
 
-# Command — escape hatch, runs via shell
-command = { script = "redis-cli -u $REDIS_URL LLEN mykey", layer_arns = [] }
+# Command — escape hatch, runs via shell; layer_arns supplies binaries (e.g. redis-cli)
+command = { script = "redis-cli -u $REDIS_URL LLEN mykey", layer_arns = ["arn:aws:lambda:us-east-1:123456789012:layer:redis-cli:1"] }
 ```
 
 For `target_avg`, make sure the source returns a per-task **average** (e.g. CloudWatch `Average`); for `per`, make sure it returns a **total** (e.g. queue length).
@@ -172,6 +185,8 @@ For `target_avg`, make sure the source returns a per-task **average** (e.g. Clou
 | `aws_lambda_permission` | Allow EventBridge to invoke |
 | `aws_cloudwatch_log_group` | Lambda logs with retention |
 | `aws_ssm_parameter` | Scaling state storage |
+| `aws_sqs_queue` + `aws_lambda_function_event_invoke_config` | DLQ for failed async invocations (when `create_dead_letter_queue = true`) |
+| `aws_cloudwatch_metric_alarm` | Error alarm (when `error_alarm_sns_topic_arns` is set) |
 
 ## Key Variables
 
@@ -192,6 +207,8 @@ For `target_avg`, make sure the source returns a per-task **average** (e.g. Clou
 | `lambda_timeout` | `number` | `30` | Lambda timeout (seconds) |
 | `lambda_memory` | `number` | `256` | Lambda memory (MB) |
 | `log_retention` | `number` | `14` | CloudWatch log retention (days) |
+| `create_dead_letter_queue` | `bool` | `false` | Create an SQS DLQ for invocations that fail after Lambda's retries |
+| `error_alarm_sns_topic_arns` | `list(string)` | `[]` | If set, create a CloudWatch alarm on the Lambda's `Errors` metric notifying these topics |
 | `tags` | `map(string)` | `{}` | Tags for all resources |
 
 At least one of `targets` / `scale_out_rules` / `scale_in_rules` must be set.
@@ -204,13 +221,45 @@ At least one of `targets` / `scale_out_rules` / `scale_in_rules` must be set.
 | `lambda_function_name` | Name of the autoscaler Lambda |
 | `log_group_name` | CloudWatch log group name |
 | `schedule_rule_arn` | EventBridge schedule rule ARN |
+| `dead_letter_queue_arn` | ARN of the DLQ, if created |
+| `error_alarm_arn` | ARN of the error alarm, if created |
+
+## Security
+
+This module runs arbitrary metric readers with an IAM role and, for the
+`command` source, a shell. Keep the following in mind:
+
+- **Secrets in source config are stored in plaintext.** Everything under
+  `sources` (Redis/BullMQ URLs with `:password@`, HTTP `Authorization` headers,
+  Victoria Metrics `username`/`password`) is serialized into the Lambda's
+  `CONFIG` environment variable and into Terraform state. Anyone with
+  `lambda:GetFunctionConfiguration` or state access can read them. Prefer
+  short-lived / narrowly-scoped credentials, restrict access to state, and
+  consider fronting the metric endpoint with something that doesn't require a
+  long-lived secret. Source-read *errors* are credential-sanitized before they
+  reach the logs, but the config values themselves are not obfuscated.
+- **The `command` source executes its `script` via `shell=True`.** It is a full
+  code-execution primitive gated only on the trust of your Terraform config —
+  treat write access to the `sources` variable as equivalent to code execution
+  in the Lambda. Only use it with values you fully control.
+- **IAM is least-privilege where AWS allows it.** ECS and SSM grants are scoped
+  to the specific service/parameter ARNs; the SQS grant is scoped to the queue
+  ARNs derived from your `queue_url`s. `cloudwatch:GetMetricStatistics` uses
+  `Resource = "*"` because IAM does not support resource-level ARNs for it.
+- **Operational visibility.** Set `error_alarm_sns_topic_arns` (and optionally
+  `create_dead_letter_queue`) so a persistently failing autoscaler alarms rather
+  than silently stopping.
 
 ## Testing
 
-Pure decision logic lives in `evaluate()` (no AWS calls) and is unit-tested:
+The scaling decision core (`evaluate()`, no AWS calls) is exhaustively
+unit-tested, and every adapter plus the `handler()` I/O layer is covered with
+`fakeredis` / `responses` / stubbed boto3 clients — no network access required.
 
 ```bash
-cd lambda && python -m pytest tests/
+python -m pip install -r lambda/requirements-dev.txt
+pytest                 # config in pyproject.toml
+ruff check lambda/
 ```
 
 ## Cost

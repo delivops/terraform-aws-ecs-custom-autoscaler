@@ -31,8 +31,13 @@ variable "max_replicas" {
 
 variable "schedule" {
   type        = string
-  description = "EventBridge rate expression (e.g., 'rate(1 minute)', 'rate(5 minutes)')"
+  description = "EventBridge schedule expression (e.g., 'rate(1 minute)', 'cron(0 * * * ? *)')"
   default     = "rate(1 minute)"
+
+  validation {
+    condition     = can(regex("^(rate|cron)\\(.+\\)$", var.schedule))
+    error_message = "schedule must be a rate(...) or cron(...) expression."
+  }
 }
 
 # --- Sources ---------------------------------------------------------------
@@ -143,6 +148,22 @@ variable "sources" {
       )
     ])
     error_message = "Exactly one of 'key' or 'keys' must be set in each redis source."
+  }
+
+  # The SQS IAM grant is derived from the queue URL by string-splitting the host
+  # and path (see main.tf). Enforce the standard
+  # https://sqs.<region>.amazonaws.com/<account-id>/<queue-name> shape so the
+  # reconstructed ARN is correct; a malformed URL would otherwise yield a
+  # silently non-functional permission.
+  validation {
+    condition = alltrue([
+      for s in values(var.sources) :
+      s.sqs == null || can(regex(
+        "^https://sqs\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?/[0-9]{12}/[^/]+$",
+        try(s.sqs.queue_url, "")
+      ))
+    ])
+    error_message = "Each sqs source's 'queue_url' must be a standard https://sqs.<region>.amazonaws.com/<account-id>/<queue-name> URL."
   }
 }
 
@@ -353,12 +374,22 @@ variable "scale_out_cooldown" {
   type        = number
   description = "Minimum seconds between scale-out actions"
   default     = 60
+
+  validation {
+    condition     = var.scale_out_cooldown >= 0
+    error_message = "scale_out_cooldown must be >= 0."
+  }
 }
 
 variable "scale_in_cooldown" {
   type        = number
   description = "Minimum seconds between scale-in actions"
   default     = 600
+
+  validation {
+    condition     = var.scale_in_cooldown >= 0
+    error_message = "scale_in_cooldown must be >= 0."
+  }
 }
 
 variable "vpc_config" {
@@ -372,24 +403,54 @@ variable "vpc_config" {
 
 variable "lambda_timeout" {
   type        = number
-  description = "Lambda timeout in seconds"
+  description = "Lambda timeout in seconds (1-900)"
   default     = 30
+
+  validation {
+    condition     = var.lambda_timeout >= 1 && var.lambda_timeout <= 900
+    error_message = "lambda_timeout must be between 1 and 900 seconds."
+  }
 }
 
 variable "lambda_memory" {
   type        = number
-  description = "Lambda memory in MB"
+  description = "Lambda memory in MB (128-10240)"
   default     = 256
+
+  validation {
+    condition     = var.lambda_memory >= 128 && var.lambda_memory <= 10240
+    error_message = "lambda_memory must be between 128 and 10240 MB."
+  }
 }
 
 variable "log_retention" {
   type        = number
-  description = "CloudWatch log retention in days"
+  description = "CloudWatch log retention in days (must be a value CloudWatch Logs accepts)"
   default     = 14
+
+  validation {
+    condition = contains(
+      [0, 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653],
+      var.log_retention
+    )
+    error_message = "log_retention must be one of the values CloudWatch Logs accepts (0, 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653)."
+  }
 }
 
 variable "tags" {
   type        = map(string)
   description = "Tags to apply to all resources"
   default     = {}
+}
+
+variable "create_dead_letter_queue" {
+  type        = bool
+  description = "Create an SQS dead-letter queue for asynchronous invocations that fail after Lambda's built-in retries, so dropped scaling ticks are captured instead of lost."
+  default     = false
+}
+
+variable "error_alarm_sns_topic_arns" {
+  type        = list(string)
+  description = "If non-empty, create a CloudWatch alarm on the Lambda's Errors metric that notifies these SNS topic ARNs. A persistently failing autoscaler otherwise stops scaling silently."
+  default     = []
 }

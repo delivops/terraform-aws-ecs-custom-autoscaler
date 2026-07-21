@@ -1,5 +1,6 @@
 data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
 
 locals {
   raw_function_name = "ecs-autoscaler-${var.cluster_name}-${var.service_name}"
@@ -45,7 +46,8 @@ locals {
   # URL: https://sqs.<region>.amazonaws.com/<account-id>/<queue-name>
   sqs_queue_arns = [
     for s in values(var.sources) : format(
-      "arn:aws:sqs:%s:%s:%s",
+      "arn:%s:sqs:%s:%s:%s",
+      data.aws_partition.current.partition,
       split(".", split("/", s.sqs.queue_url)[2])[1], # region, from the host
       split("/", s.sqs.queue_url)[3],                # account id
       split("/", s.sqs.queue_url)[4],                # queue name
@@ -145,7 +147,7 @@ resource "aws_iam_role_policy" "ecs_scaling" {
         "ecs:DescribeServices",
         "ecs:UpdateService",
       ]
-      Resource = "arn:aws:ecs:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:service/${var.cluster_name}/${var.service_name}"
+      Resource = "arn:${data.aws_partition.current.partition}:ecs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:service/${var.cluster_name}/${var.service_name}"
     }]
   })
 }
@@ -180,29 +182,14 @@ resource "aws_iam_role_policy" "ssm" {
         "ssm:GetParameter",
         "ssm:PutParameter",
       ]
-      Resource = "arn:aws:ssm:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_path}"
+      Resource = "arn:${data.aws_partition.current.partition}:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_path}"
     }]
   })
 }
 
-resource "aws_iam_role_policy" "vpc" {
-  count = var.vpc_config != null ? 1 : 0
-  name  = "vpc"
-  role  = module.lambda_function.lambda_role_name
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "ec2:CreateNetworkInterface",
-        "ec2:DescribeNetworkInterfaces",
-        "ec2:DeleteNetworkInterface",
-      ]
-      Resource = "*"
-    }]
-  })
-}
+# VPC/ENI permissions are attached by the lambda module itself via
+# `attach_network_policy` (the AWS-managed AWSLambdaVPCAccessExecutionRole).
+# A separate inline policy here would just duplicate that grant.
 
 resource "aws_iam_role_policy" "cloudwatch" {
   count = contains(local.source_types, "cloudwatch") ? 1 : 0
@@ -211,6 +198,8 @@ resource "aws_iam_role_policy" "cloudwatch" {
 
   policy = jsonencode({
     Version = "2012-10-17"
+    # cloudwatch:GetMetricStatistics does not support resource-level ARNs, so
+    # "*" is required by IAM for this action.
     Statement = [{
       Effect   = "Allow"
       Action   = ["cloudwatch:GetMetricStatistics"]
@@ -274,6 +263,61 @@ resource "aws_ssm_parameter" "cooldown_state" {
   lifecycle {
     ignore_changes = [value]
   }
+}
+
+# --- Dead-letter queue + async failure destination ---
+
+resource "aws_sqs_queue" "dlq" {
+  count                     = var.create_dead_letter_queue ? 1 : 0
+  name                      = "${local.function_name}-dlq"
+  message_retention_seconds = 1209600 # 14 days
+  tags                      = var.tags
+}
+
+resource "aws_lambda_function_event_invoke_config" "this" {
+  count         = var.create_dead_letter_queue ? 1 : 0
+  function_name = module.lambda_function.lambda_function_name
+
+  destination_config {
+    on_failure {
+      destination = aws_sqs_queue.dlq[0].arn
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "dlq" {
+  count = var.create_dead_letter_queue ? 1 : 0
+  name  = "dlq"
+  role  = module.lambda_function.lambda_role_name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["sqs:SendMessage"]
+      Resource = aws_sqs_queue.dlq[0].arn
+    }]
+  })
+}
+
+# --- Error alarm ---
+
+resource "aws_cloudwatch_metric_alarm" "errors" {
+  count               = length(var.error_alarm_sns_topic_arns) > 0 ? 1 : 0
+  alarm_name          = "${local.function_name}-errors"
+  alarm_description   = "Autoscaler Lambda invocation errors for ${var.cluster_name}/${var.service_name}"
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = module.lambda_function.lambda_function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.error_alarm_sns_topic_arns
+  ok_actions          = var.error_alarm_sns_topic_arns
+  tags                = var.tags
 }
 
 # --- State Migration ---

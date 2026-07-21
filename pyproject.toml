@@ -1,0 +1,17 @@
+[tool.pytest.ini_options]
+# Make the lambda/ package root importable (handler, adapters) without the
+# sys.path hack in conftest.py.
+pythonpath = ["lambda"]
+testpaths = ["lambda/tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = ["lambda/layer", "*.zip"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"lambda/tests/*" = ["B011"]

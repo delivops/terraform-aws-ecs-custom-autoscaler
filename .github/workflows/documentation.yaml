@@ -1,20 +1,31 @@
 name: Generate terraform docs
+
+# Runs on pull requests from branches in this repo only. Fork PRs get a
+# read-only token, so the doc auto-commit (git-push) would fail — skip them.
 on:
-  - pull_request
-  - push
+  pull_request:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: terraform-docs-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   docs:
     runs-on: ubuntu-latest
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.ref }}
 
       - name: Render terraform docs and push changes back to PR
-        uses: terraform-docs/gh-actions@main
+        # Pinned to a released tag rather than @main for reproducible, auditable runs.
+        uses: terraform-docs/gh-actions@v1.3.0
         with:
           working-dir: .
           output-file: README.md

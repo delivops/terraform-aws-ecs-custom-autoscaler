@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import boto3
 
@@ -21,7 +21,7 @@ def read_metric(config):
     statistic = config.get("statistic", "Average")
     period = config.get("period", 60)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     response = cloudwatch.get_metric_statistics(
         Namespace=namespace,

@@ -1,7 +1,4 @@
-import redis as redis_lib
-
-_client = None
-_client_url = None
+from ._redis_client import get_client
 
 # BullMQ key suffixes and their Redis types
 QUEUE_KEYS = {
@@ -14,17 +11,6 @@ QUEUE_KEYS = {
 }
 
 
-def _get_client(url):
-    global _client, _client_url
-    if _client is None or _client_url != url:
-        if _client is not None:
-            _client.close()
-        _client = redis_lib.from_url(url, socket_connect_timeout=5, socket_timeout=5,
-                                       retry_on_timeout=True, health_check_interval=30)
-        _client_url = url
-    return _client
-
-
 def read_metric(config):
     """Read total job count from a BullMQ queue.
 
@@ -34,7 +20,7 @@ def read_metric(config):
         prefix: key prefix (default: "bull")
         include: list of states to count (default: ["wait", "active", "delayed"])
     """
-    client = _get_client(config["url"])
+    client = get_client(config["url"])
     queue_name = config["queue_name"]
     prefix = config.get("prefix", "bull")
     include = config.get("include", ["wait", "active", "delayed"])
