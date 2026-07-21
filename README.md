@@ -207,6 +207,7 @@ For `target_avg`, make sure the source returns a per-task **average** (e.g. Clou
 | `lambda_timeout` | `number` | `30` | Lambda timeout (seconds) |
 | `lambda_memory` | `number` | `256` | Lambda memory (MB) |
 | `log_retention` | `number` | `14` | CloudWatch log retention (days) |
+| `secret_kms_key_arns` | `list(string)` | `[]` | KMS keys to allow `kms:Decrypt` on, for secrets encrypted with a customer-managed key |
 | `create_dead_letter_queue` | `bool` | `false` | Create an SQS DLQ for invocations that fail after Lambda's retries |
 | `error_alarm_sns_topic_arns` | `list(string)` | `[]` | If set, create a CloudWatch alarm on the Lambda's `Errors` metric notifying these topics |
 | `tags` | `map(string)` | `{}` | Tags for all resources |
@@ -229,15 +230,14 @@ At least one of `targets` / `scale_out_rules` / `scale_in_rules` must be set.
 This module runs arbitrary metric readers with an IAM role and, for the
 `command` source, a shell. Keep the following in mind:
 
-- **Secrets in source config are stored in plaintext.** Everything under
-  `sources` (Redis/BullMQ URLs with `:password@`, HTTP `Authorization` headers,
-  Victoria Metrics `username`/`password`) is serialized into the Lambda's
-  `CONFIG` environment variable and into Terraform state. Anyone with
-  `lambda:GetFunctionConfiguration` or state access can read them. Prefer
-  short-lived / narrowly-scoped credentials, restrict access to state, and
-  consider fronting the metric endpoint with something that doesn't require a
-  long-lived secret. Source-read *errors* are credential-sanitized before they
-  reach the logs, but the config values themselves are not obfuscated.
+- **Keep secrets out of config — use runtime references.** Any secret-bearing
+  value under `sources` can be an `ssm:` / `secretsmanager:` reference that the
+  Lambda resolves at invocation time (see [Secrets](#secrets) below), so the real
+  credential never enters the `CONFIG` environment variable or Terraform state.
+  A **literal** secret, by contrast, is serialized into both in plaintext and is
+  readable by anyone with `lambda:GetFunctionConfiguration` or state access —
+  only use literals for values that aren't sensitive. Source-read *errors* are
+  credential-sanitized before they reach the logs regardless.
 - **The `command` source executes its `script` via `shell=True`.** It is a full
   code-execution primitive gated only on the trust of your Terraform config —
   treat write access to the `sources` variable as equivalent to code execution
@@ -249,6 +249,37 @@ This module runs arbitrary metric readers with an IAM role and, for the
 - **Operational visibility.** Set `error_alarm_sns_topic_arns` (and optionally
   `create_dead_letter_queue`) so a persistently failing autoscaler alarms rather
   than silently stopping.
+
+### Secrets
+
+Any secret-bearing value in a source block may be a **runtime reference** instead
+of a literal. The Lambda resolves it on each tick, so the secret lives only in
+SSM / Secrets Manager — never in the `CONFIG` env var or Terraform state.
+
+| Reference | Resolved via |
+|---|---|
+| `ssm:<parameter-name>` | SSM `GetParameter` (decrypted) |
+| `secretsmanager:<name-or-arn>` | Secrets Manager `GetSecretValue` |
+| append `#<json-key>` | take one key from a JSON secret |
+
+```hcl
+sources = {
+  jobs = {
+    type  = "redis"
+    redis = { url = "ssm:/prod/redis-url", key = "jobs", command = "LLEN" }   # whole URL from SSM
+  }
+  api = {
+    type = "http"
+    http = { url = "https://api/metrics", headers = { Authorization = "secretsmanager:prod/api-token" } }
+  }
+}
+```
+
+The reference must be the **entire** value (store the full connection string /
+header value as the secret). IAM is auto-scoped to exactly the referenced
+parameters/secrets; set `secret_kms_key_arns` for customer-managed KMS keys. The
+`command` source's `script` is not resolved — have the script fetch its own
+secrets.
 
 ## Testing
 

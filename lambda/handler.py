@@ -8,6 +8,7 @@ import re
 from datetime import UTC, datetime
 
 import boto3
+import secret_resolver
 from adapters import (
     bullmq_adapter,
     cloudwatch_adapter,
@@ -368,9 +369,12 @@ def handler(event, context):
     sources = config["sources"]
     ssm_path = config["ssm_path"]
 
-    # 1. Read each referenced source once; record failures.
+    # 1. Read each referenced source once; record failures. Secret references
+    #    in a source's config are resolved at runtime (a per-tick cache dedupes
+    #    repeated references) so real credentials never sit in CONFIG or state.
     source_values = {}
     source_errors = {}
+    secret_cache = {}
     for name in _referenced_sources(config):
         spec = sources.get(name)
         if spec is None:
@@ -381,7 +385,8 @@ def handler(event, context):
             source_errors[name] = f"unknown source type: {spec['type']}"
             continue
         try:
-            source_values[name] = adapter(json.loads(spec["config"]))
+            resolved = secret_resolver.resolve(json.loads(spec["config"]), secret_cache)
+            source_values[name] = adapter(resolved)
         except Exception as e:  # noqa: BLE001 — any source failure is non-fatal
             safe_error = _sanitize(e)
             source_errors[name] = safe_error

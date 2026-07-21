@@ -8,6 +8,7 @@ import json
 
 import handler
 import pytest
+import secret_resolver
 
 # --- credential sanitization ------------------------------------------------
 
@@ -198,3 +199,27 @@ def test_handler_noop_does_not_update_or_persist(monkeypatch):
     assert out["action"] == "none"
     assert ecs.update_calls == []
     assert ssm.put_calls == []  # new_state == state -> no write
+
+
+def test_handler_resolves_secret_references_before_adapter(monkeypatch):
+    class _FakeSsmSecret:
+        def get_parameter(self, Name, WithDecryption):
+            return {"Parameter": {"Value": "redis://:realpass@host:6379"}}
+
+    monkeypatch.setattr(secret_resolver, "ssm", _FakeSsmSecret())
+
+    received = {}
+
+    def capturing_adapter(cfg):
+        received.update(cfg)
+        return 100
+
+    config = _base_config(
+        sources={"q": {"type": "fake", "config": json.dumps({"url": "ssm:/prod/redis/url"})}}
+    )
+    ecs = _FakeEcs(desired=2, running=2)
+    ssm = _FakeSsm(value=None)
+    _run(monkeypatch, config, {"fake": capturing_adapter}, ecs, ssm)
+
+    # The adapter sees the resolved secret, never the raw reference.
+    assert received["url"] == "redis://:realpass@host:6379"

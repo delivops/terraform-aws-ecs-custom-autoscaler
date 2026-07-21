@@ -59,6 +59,42 @@ locals {
     for s in values(var.sources) : try(s.command.layer_arns, []) if s.type == "command"
   ]))
 
+  # Secret references (ssm:<name> / secretsmanager:<id>, optional #json-key) that
+  # the Lambda resolves at runtime. Extract them from the exact JSON payload each
+  # source ships in, so IAM is scoped to precisely the referenced secrets. The
+  # surrounding quotes anchor to whole-value references (an incidental
+  # "https://ssm:8080" inside a URL is not matched).
+  _secret_refs = distinct(flatten([
+    for cfg in values(local.sources_for_lambda)[*].config :
+    [for m in regexall("\"((?:ssm|secretsmanager):[^\"]+)\"", cfg) : m[0]]
+  ]))
+
+  # A parameter ARN is always ".../parameter/<name-without-leading-slash>",
+  # so normalize whether the reference was written "ssm:/foo" or "ssm:foo".
+  ssm_secret_arns = distinct([
+    for ref in local._secret_refs : format(
+      "arn:%s:ssm:%s:%s:parameter/%s",
+      data.aws_partition.current.partition,
+      data.aws_region.current.region,
+      data.aws_caller_identity.current.account_id,
+      trimprefix(split("#", trimprefix(ref, "ssm:"))[0], "/"),
+    ) if startswith(ref, "ssm:")
+  ])
+
+  secretsmanager_secret_arns = distinct([
+    for ref in local._secret_refs : (
+      startswith(split("#", trimprefix(ref, "secretsmanager:"))[0], "arn:")
+      ? split("#", trimprefix(ref, "secretsmanager:"))[0]
+      : format(
+        "arn:%s:secretsmanager:%s:%s:secret:%s*",
+        data.aws_partition.current.partition,
+        data.aws_region.current.region,
+        data.aws_caller_identity.current.account_id,
+        split("#", trimprefix(ref, "secretsmanager:"))[0],
+      )
+    ) if startswith(ref, "secretsmanager:")
+  ])
+
   # All explicitly-named policies, for uniqueness validation
   policy_names = concat(
     [for t in var.targets : t.name if t.name != null],
@@ -183,6 +219,55 @@ resource "aws_iam_role_policy" "ssm" {
         "ssm:PutParameter",
       ]
       Resource = "arn:${data.aws_partition.current.partition}:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter${local.ssm_path}"
+    }]
+  })
+}
+
+# Runtime secret resolution — grants scoped to exactly the referenced secrets.
+
+resource "aws_iam_role_policy" "ssm_secrets" {
+  count = length(local.ssm_secret_arns) > 0 ? 1 : 0
+  name  = "ssm-secrets"
+  role  = module.lambda_function.lambda_role_name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["ssm:GetParameter"]
+      Resource = local.ssm_secret_arns
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "secretsmanager" {
+  count = length(local.secretsmanager_secret_arns) > 0 ? 1 : 0
+  name  = "secretsmanager"
+  role  = module.lambda_function.lambda_role_name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = local.secretsmanager_secret_arns
+    }]
+  })
+}
+
+# For secrets encrypted with a customer-managed KMS key. Secrets under the
+# AWS-managed keys (aws/ssm, aws/secretsmanager) need no explicit grant.
+resource "aws_iam_role_policy" "secret_kms" {
+  count = length(var.secret_kms_key_arns) > 0 ? 1 : 0
+  name  = "secret-kms"
+  role  = module.lambda_function.lambda_role_name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["kms:Decrypt"]
+      Resource = var.secret_kms_key_arns
     }]
   })
 }

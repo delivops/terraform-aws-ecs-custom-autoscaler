@@ -18,7 +18,11 @@ module "queue_autoscaler" {
     jobs = {
       type = "redis"
       redis = {
-        url     = "redis://my-redis.example.cache.amazonaws.com:6379/0"
+        # The connection string (which may carry a password) is stored in SSM as
+        # a SecureString and resolved at runtime — only this reference lives in
+        # the Lambda env var and Terraform state. Use a literal URL instead if
+        # there is no secret to protect. IAM for the parameter is auto-granted.
+        url     = "ssm:/prod/queue_worker/redis-url"
         key     = "myapp:jobs:pending"
         command = "LLEN"
       }

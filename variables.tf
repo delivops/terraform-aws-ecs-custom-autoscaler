@@ -48,6 +48,16 @@ variable "sources" {
     cloudwatch, sqs, victoria_metrics, command) and exactly one matching
     configuration block. Sources are referenced by their map key from `targets`
     and `*_rules`.
+
+    Any secret-bearing value (e.g. a Redis URL with a password, an HTTP
+    Authorization header, Victoria Metrics password) may be given as a runtime
+    secret reference instead of a literal, so the secret never lands in the
+    Lambda env var or Terraform state:
+      "ssm:<parameter-name>"            resolved via SSM GetParameter (decrypted)
+      "secretsmanager:<name-or-arn>"    resolved via Secrets Manager
+      append "#<json-key>" to either    take one key from a JSON secret
+    IAM is auto-scoped to the referenced secrets; set `secret_kms_key_arns` for
+    customer-managed KMS keys.
   EOT
 
   type = map(object({
@@ -390,6 +400,12 @@ variable "scale_in_cooldown" {
     condition     = var.scale_in_cooldown >= 0
     error_message = "scale_in_cooldown must be >= 0."
   }
+}
+
+variable "secret_kms_key_arns" {
+  type        = list(string)
+  description = "KMS key ARNs to allow the Lambda to kms:Decrypt, for source secrets (ssm:/secretsmanager: references) encrypted with a customer-managed key. Secrets under the AWS-managed keys need no entry here."
+  default     = []
 }
 
 variable "vpc_config" {

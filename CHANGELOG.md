@@ -11,6 +11,12 @@ automatically from `main` via conventional commits.
   `TypeError`. A missing key under `GET` now counts as `0`.
 
 ### Security
+- **Runtime secret resolution.** Source-config values may be `ssm:<name>` or
+  `secretsmanager:<name-or-arn>` references (optionally `#<json-key>`) that the
+  Lambda resolves at invocation time, so credentials no longer need to sit in the
+  `CONFIG` environment variable or Terraform state. IAM is auto-scoped to the
+  referenced parameters/secrets; new `secret_kms_key_arns` grants `kms:Decrypt`
+  for customer-managed keys. Literal values remain supported.
 - Source-read errors are sanitized before logging — credentials embedded in
   Redis/HTTP URLs and `Authorization`/token strings are redacted from CloudWatch
   Logs and the decision log.
